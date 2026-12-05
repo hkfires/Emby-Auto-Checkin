@@ -77,22 +77,23 @@ $(document).ready(function() {
     function updateModelInputMode() {
         const useManualModel = modelSelect.val() === manualModelValue;
         manualModelEntry.toggle(useManualModel);
-        modelSelect.prop('disabled', useManualModel);
         if (useManualModel) {
             modelSelect.removeAttr('name');
-            manualModelInput.attr('name', 'model_name').prop('disabled', false).prop('required', true).trigger('focus');
+            manualModelInput.attr('name', 'model_name').prop('disabled', false).prop('required', true);
         } else {
             modelSelect.attr('name', 'model_name');
             manualModelInput.removeAttr('name').prop('disabled', true).prop('required', false);
         }
     }
 
-    modelSelect.on('change', updateModelInputMode);
+    modelSelect.on('change', function() {
+        updateModelInputMode();
+        if (modelSelect.val() === manualModelValue) manualModelInput.trigger('focus');
+    });
     updateModelInputMode();
 
     $('#fetch-models-btn').on('click', function() {
         const btn = $(this);
-        const selectedModel = modelSelect.val();
         const apiUrl = $('#api_url').val();
         const apiKey = $('#api_key').val();
 
@@ -112,6 +113,7 @@ $(document).ready(function() {
             dataType: 'json',
             success: function(response) {
                 if (response.success) {
+                    const selectedModel = modelSelect.val();
                     modelSelect.empty().append($('<option>', {
                         value: '',
                         text: '请选择模型',
@@ -128,11 +130,7 @@ $(document).ready(function() {
                         modelSelect.append($('<option>', { value: selectedModel, text: selectedModel }));
                     }
                     modelSelect.append($('<option>', { value: manualModelValue, text: '手动输入模型名称…' }));
-                    if (selectedModel === manualModelValue) {
-                        modelSelect.val(manualModelValue);
-                    } else if (selectedModel && modelSelect.find('option').filter(function() {
-                        return this.value === selectedModel;
-                    }).length) {
+                    if (selectedModel) {
                         modelSelect.val(selectedModel);
                     }
                     updateModelInputMode();
