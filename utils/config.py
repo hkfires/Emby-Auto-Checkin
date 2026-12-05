@@ -4,6 +4,9 @@ from filelock import FileLock
 
 DATA_DIR = "data"
 CONFIG_FILE = os.path.join(DATA_DIR, 'config_data.json')
+LLM_API_COMPLETIONS = 'completions'
+LLM_API_DECISIONS = 'decisions'
+LLM_API_TYPES = (LLM_API_COMPLETIONS, LLM_API_DECISIONS)
 
 _config_locks = {}
 _config_locks_guard = threading.Lock()
@@ -38,6 +41,7 @@ def _get_default_config():
             "api_base_url": "https://api.telegram.org"
         },
         "llm_settings": {
+            "api_type": LLM_API_COMPLETIONS,
             "api_url": "",
             "api_key": "",
             "model_name": ""
@@ -57,12 +61,9 @@ def load_config():
         save_config(default_config)
         return default_config
     
-    try:
-        with get_config_lock(CONFIG_FILE):
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return _get_default_config()
+    with get_config_lock(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            config = json.load(f)
 
     config.setdefault("api_id", None)
     config.setdefault("api_hash", None)
@@ -81,12 +82,13 @@ def load_config():
     notification_settings.setdefault("chat_id", "")
     notification_settings.setdefault("api_base_url", "https://api.telegram.org")
 
-    config.setdefault("llm_settings", {
-        "api_url": "",
-        "api_key": "",
-        "model_name": "",
-        "enabled": False
-    })
+    llm_settings = config.setdefault("llm_settings", {})
+    if not isinstance(llm_settings, dict):
+        raise ValueError("配置项 llm_settings 必须是 JSON 对象。")
+    llm_settings.setdefault("api_type", LLM_API_COMPLETIONS)
+    llm_settings.setdefault("api_url", "")
+    llm_settings.setdefault("api_key", "")
+    llm_settings.setdefault("model_name", "")
 
     migrated_to_slots_this_run = False
 

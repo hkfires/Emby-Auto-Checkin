@@ -1,8 +1,8 @@
-import asyncio, re, base64, httpx, io, json
+import asyncio, re, httpx, io, json
 import math
-from openai import AsyncOpenAI
 from telethon import events, errors
-from utils.config import load_config
+from utils.config import LLM_API_COMPLETIONS, load_config
+from utils.vision import recognize_image
 
 class StrategyConfigurationError(ValueError):
     """Invalid task configuration, distinct from Telegram entity lookup errors."""
@@ -616,54 +616,22 @@ class VisionCaptchaStrategy(CheckinStrategy):
         self.base_api_url = llm_settings.get('api_url', '').strip().rstrip('/')
         self.api_key = llm_settings.get('api_key')
         self.model_name = llm_settings.get('model_name')
+        self.api_type = llm_settings.get('api_type', LLM_API_COMPLETIONS)
 
     async def _call_vision_api(self, image_bytes, options):
         if not self.base_api_url or not self.api_key or not self.model_name:
             return {"success": False, "message": "LLM API未配置，请在API设置中完成配置。"}
 
-        client = AsyncOpenAI(
-            base_url=f"{self.base_api_url}/v1",
-            api_key=self.api_key,
-        )
-        
-        base64_image = base64.b64encode(image_bytes).decode('utf-8')
-        
-        options_text = ", ".join([f"'{opt}'" for opt in options])
-        prompt_text = (
-            f"请根据图片内容，从以下选项中选择最匹配的一个，并只返回该选项的文本，"
-            f"严禁包含任何其他文字、标点、说明、置信度或格式标记。\n"
-            f"选项: {options_text}"
-        )
-
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt_text},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
-                ]
-            }
-        ]
-
         try:
-            self.logger.info(f"用户 {self.nickname_for_logging}: 正在调用 Vision API。模型: {self.model_name}, 提示: {prompt_text}")
-            full_content = ""
-            stream = await client.chat.completions.create(
-                model=self.model_name,
-                messages=messages,
-                stream=True,
-                timeout=60
+            self.logger.info(f"用户 {self.nickname_for_logging}: 正在调用 Vision API。类型: {self.api_type}，模型: {self.model_name}")
+            answer = await recognize_image(
+                self.base_api_url, self.api_key, self.model_name, self.api_type,
+                image_bytes, 'image/jpeg', options,
             )
-            async for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    full_content += chunk.choices[0].delta.content
-
-            self.logger.info(f"用户 {self.nickname_for_logging}: Vision API 完整响应: {full_content}")
-            return {"success": True, "content": full_content.strip()}
-
+            return {"success": True, "content": answer}
         except Exception as e:
-            self.logger.error(f"用户 {self.nickname_for_logging}: 调用或解析 Vision API 响应时发生未知错误: {e}")
-            return {"success": False, "message": f"解析 Vision API 响应失败: {e}"}
+            self.logger.error(f"用户 {self.nickname_for_logging}: Vision API 调用失败: {e}")
+            return {"success": False, "message": f"图片识别失败: {e}"}
 
     async def execute(self):
         self.logger.info(f"用户 {self.nickname_for_logging}: 使用 VisionCaptchaStrategy 开始执行操作。")
@@ -687,8 +655,9 @@ class VisionCaptchaStrategy(CheckinStrategy):
                     if response_message.buttons:
                         for row in response_message.buttons:
                             for button in row:
-                                if hasattr(button, 'text') and button.text:
-                                    available_options.append(button.text.strip())
+                                option = (getattr(button, 'text', None) or '').strip()
+                                if option:
+                                    available_options.append(option)
                     
                     if not available_options:
                         self.logger.warning(f"用户 {self.nickname_for_logging}: 收到图片消息但未找到任何按钮选项。")

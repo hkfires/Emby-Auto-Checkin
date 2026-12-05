@@ -11,12 +11,18 @@
         <h4 class="alert-heading">配置提示</h4>
         <ul>
             <li>API URL 请填写基础地址 (Base URL)，例如 <code>https://api.example.com</code>。程序会自动在末尾拼接 <code>/v1</code>，请勿重复添加。</li>
-            <li>推荐使用 <code>gemini-2.5-flash-lite</code> 模型，它在速度和识别准确率上表现优异且成本较低。</li>
-            <li>请确保填写的 API Key 拥有调用所选模型的权限。</li>
+            <li>所选模型和 API Key 必须支持对应接口的图片输入。若模型列表中没有所需模型，可以手动填写模型名称。</li>
         </ul>
     </div>
 
     <form method="POST" action="{{ url_for('views.llm_settings_page') }}">
+        <div class="mb-3">
+            <label for="api_type" class="form-label">API 类型</label>
+            <select class="form-select" id="api_type" name="api_type">
+                <option value="completions"{% if llm_settings.api_type != 'decisions' %} selected{% endif %}>Chat Completions</option>
+                <option value="decisions"{% if llm_settings.api_type == 'decisions' %} selected{% endif %}>Decisions</option>
+            </select>
+        </div>
         <div class="mb-3">
             <label for="api_url" class="form-label">API URL</label>
             <input type="url" class="form-control" id="api_url" name="api_url" value="{{ llm_settings.api_url or '' }}" placeholder="只支持OpenAI兼容模式API" required>
@@ -28,22 +34,17 @@
         <div class="mb-3">
             <label for="model_name" class="form-label">模型名称</label>
             <div class="input-group">
-                <select class="form-control" id="model_name" name="model_name" required>
-                    {% if llm_settings.model_name %}
-                        <option value="{{ llm_settings.model_name }}" selected>{{ llm_settings.model_name }}</option>
-                    {% else %}
-                        <option value="" disabled selected>请先获取模型列表</option>
-                    {% endif %}
-                </select>
+                <input type="text" class="form-control" id="model_name" name="model_name" list="llm-models" value="{{ llm_settings.model_name or '' }}" placeholder="填写模型名称，或获取模型列表" required>
                 <button class="btn btn-outline-secondary" type="button" id="fetch-models-btn">获取模型列表</button>
             </div>
+            <datalist id="llm-models"></datalist>
         </div>
         <button type="button" class="btn btn-primary" id="test-and-save-llm-settings">测试模型并保存</button>
     </form>
     <div class="row mt-4">
         <div class="col-md-5">
             <h5>测试图片预览</h5>
-            <p>点击“测试模型”按钮时，将使用以下图片进行识别。</p>
+            <p>测试会使用所选 API 发送下方照片和预设选项，模拟真实签到的识别环节。</p>
             <img src="{{ url_for('static', filename='test_image.png') }}" class="img-fluid rounded border" style="max-width: 100%;" alt="测试图片">
         </div>
         <div class="col-md-7">
@@ -59,7 +60,7 @@
 $(document).ready(function() {
     $('#fetch-models-btn').on('click', function() {
         const btn = $(this);
-        const modelSelect = $('#model_name');
+        const modelList = $('#llm-models');
         const apiUrl = $('#api_url').val();
         const apiKey = $('#api_key').val();
 
@@ -79,12 +80,9 @@ $(document).ready(function() {
             dataType: 'json',
             success: function(response) {
                 if (response.success) {
-                    modelSelect.empty();
+                    modelList.empty();
                     $.each(response.models, function(i, model) {
-                        modelSelect.append($('<option>', {
-                            value: model.id,
-                            text: model.id
-                        }));
+                        modelList.append($('<option>', { value: model.id }));
                     });
                     showAlert('模型列表获取成功！', 'success');
                 } else {
@@ -108,6 +106,9 @@ $(document).ready(function() {
         const btn = $(this);
         const resultArea = $('#test-result-area');
         const form = btn.closest('form');
+        if (!form[0].reportValidity()) {
+            return;
+        }
 
         resultArea.empty().append(
             $('<p>', { class: 'text-info' }).text('正在测试模型，请稍候...')
@@ -117,11 +118,7 @@ $(document).ready(function() {
         $.ajax({
             url: "{{ url_for('api.test_llm_connection') }}",
             type: 'POST',
-            data: {
-                api_url: $('#api_url').val(),
-                api_key: $('#api_key').val(),
-                model_name: $('#model_name').val()
-            },
+            data: form.serialize(),
             dataType: 'json',
             success: function(response) {
                 const resultType = response.success ? 'success' : 'danger';

@@ -1,9 +1,11 @@
-import logging, os, asyncio, httpx, base64, json, sqlite3, threading
+import logging, os, asyncio, httpx, json, sqlite3, threading
+from pathlib import Path
 from openai import AsyncOpenAI
 from flask import Blueprint, request, jsonify, current_app, flash
 from flask_login import current_user, login_required
 import utils.config as config_storage
-from utils.config import load_config, save_config
+from utils.config import LLM_API_COMPLETIONS, LLM_API_TYPES, load_config, save_config
+from utils.vision import VisionRecognitionError, recognize_image
 from utils.log import (
     STALE_TASK_STATE_SECONDS,
     beijing_today_str,
@@ -44,76 +46,42 @@ def require_api_authentication():
 async def test_llm_connection():
     base_api_url = request.form.get('api_url', '').strip().rstrip('/')
     api_key = request.form.get('api_key')
-    model_name = request.form.get('model_name')
+    model_name = request.form.get('model_name', '').strip()
+    api_type = request.form.get('api_type', LLM_API_COMPLETIONS)
     if not all([base_api_url, api_key, model_name]):
-        return jsonify({"success": False, "message": "API URL, API Key 和模型名称均不能为空。"}), 400
-
-    client = AsyncOpenAI(
-        base_url=f"{base_api_url}/v1",
-        api_key=api_key,
-    )
-
-    image_path = os.path.join(current_app.static_folder, 'test_image.png')
-    if not os.path.exists(image_path):
-        return jsonify({"success": False, "message": "测试失败：未找到测试图片 static/test_image.png。请先放置一张图片用于测试。"}), 400
-    
-    with open(image_path, "rb") as image_file:
-        test_image_base64 = base64.b64encode(image_file.read()).decode('utf-8')
-
-    options = ('车', '社交平台', '路由器', '口罩')
-    options_text = ', '.join(f"'{option}'" for option in options)
-    prompt_text = (
-        "请根据图片内容，从以下选项中选择最匹配的一个，并只返回该选项的文本，"
-        "严禁包含任何其他文字、标点、说明、置信度或格式标记。\n"
-        f"选项: {options_text}"
-    )
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt_text},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{test_image_base64}"}}
-            ]
-        }
-    ]
+        return jsonify({"success": False, "message": "API URL、API Key 和模型名称均不能为空。"}), 400
+    if api_type not in LLM_API_TYPES:
+        return jsonify({"success": False, "message": "不支持的 LLM API 类型。"}), 400
 
     try:
-        full_content = ""
-        stream = await client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            stream=True,
-            timeout=60
+        image_bytes = (Path(current_app.static_folder) / 'test_image.png').read_bytes()
+    except FileNotFoundError:
+        return jsonify({"success": False, "message": "测试失败：未找到测试图片 static/test_image.png。"}), 400
+
+    try:
+        answer = await recognize_image(
+            base_api_url, api_key, model_name, api_type,
+            image_bytes, 'image/png', ('车', '社交平台', '路由器', '口罩'),
         )
-        async for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                full_content += chunk.choices[0].delta.content
+        if not answer:
+            return jsonify({"success": False, "message": "连接成功，但模型未返回有效答案。"})
+        if answer != '路由器':
+            if '不支持图片识别' in answer:
+                return jsonify({"success": False, "message": f"测试失败。模型不支持图片识别，返回结果：{answer}"})
+            return jsonify({"success": False, "message": f"测试失败。模型返回了非预期的结果：{answer}"})
 
-        if full_content:
-            if full_content.strip() == "路由器":
-                config = load_config()
-                llm_settings = config.get('llm_settings', {})
-                llm_settings['api_url'] = base_api_url
-                llm_settings['api_key'] = api_key
-                llm_settings['model_name'] = model_name
-                config['llm_settings'] = llm_settings
-                save_config(config)
-                
-                message = f"测试成功。模型正确识别出了图片内容为：{full_content}"
-                return jsonify({"success": True, "message": message})
-            elif "不支持图片识别" in full_content:
-                message = f"测试失败。模型不支持图片识别，返回结果：{full_content}"
-                return jsonify({"success": False, "message": message})
-            else:
-                message = f"测试失败。模型返回了非预期的结果：{full_content}"
-                return jsonify({"success": False, "message": message})
-        else:
-            message = "连接成功，但未能从API响应中解析出任何有效内容。"
-            return jsonify({"success": False, "message": message})
-
+        with config_storage.get_config_lock(config_storage.CONFIG_FILE):
+            config = load_config()
+            config.setdefault('llm_settings', {}).update(
+                api_url=base_api_url, api_key=api_key, model_name=model_name, api_type=api_type,
+            )
+            save_config(config)
+        return jsonify({"success": True, "message": f"测试成功。模型正确识别出了图片内容为：{answer}"})
+    except VisionRecognitionError as e:
+        return jsonify({"success": False, "message": f"测试失败：{e}"})
     except Exception as e:
-        logger.error(f"测试LLM API连接时发生未知错误: {e}")
-        return jsonify({"success": False, "message": f"发生未知错误: {e}"}), 500
+        logger.error(f"测试 LLM API 失败: {e}")
+        return jsonify({"success": False, "message": f"测试 LLM API 失败: {e}"}), 500
 
 @api.route('/llm/models', methods=['POST'])
 @login_required
