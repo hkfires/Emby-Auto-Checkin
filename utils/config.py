@@ -1,7 +1,24 @@
 import json, os
+import threading
+from filelock import FileLock
 
 DATA_DIR = "data"
 CONFIG_FILE = os.path.join(DATA_DIR, 'config_data.json')
+LLM_API_COMPLETIONS = 'completions'
+LLM_API_DECISIONS = 'decisions'
+LLM_API_TYPES = (LLM_API_COMPLETIONS, LLM_API_DECISIONS)
+
+_config_locks = {}
+_config_locks_guard = threading.Lock()
+
+
+def get_config_lock(config_file):
+    """Share a reentrant file lock for config updates and task-start decisions."""
+    with _config_locks_guard:
+        if config_file not in _config_locks:
+            _config_locks[config_file] = FileLock(config_file + ".lock", timeout=10)
+        return _config_locks[config_file]
+
 
 def _get_default_time_slot():
     return {"id": 1, "name": "默认时段", "start_hour": 8, "start_minute": 0, "start_second": 0, "end_hour": 22, "end_minute": 0, "end_second": 0}
@@ -17,7 +34,14 @@ def _get_default_config():
         "scheduler_enabled": False,
         "scheduler_time_slots": [_get_default_time_slot()],
         "web_users": [],
+        "notification_settings": {
+            "enabled": False,
+            "bot_token": "",
+            "chat_id": "",
+            "api_base_url": "https://api.telegram.org"
+        },
         "llm_settings": {
+            "api_type": LLM_API_COMPLETIONS,
             "api_url": "",
             "api_key": "",
             "model_name": ""
@@ -32,20 +56,14 @@ def _get_default_config():
     return cfg
 
 def load_config():
-    from filelock import FileLock
-    lock_file = CONFIG_FILE + ".lock"
     if not os.path.exists(CONFIG_FILE):
         default_config = _get_default_config()
         save_config(default_config)
         return default_config
     
-    lock = FileLock(lock_file, timeout=10)
-    try:
-        with lock:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return _get_default_config()
+    with get_config_lock(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            config = json.load(f)
 
     config.setdefault("api_id", None)
     config.setdefault("api_hash", None)
@@ -55,12 +73,22 @@ def load_config():
     config.setdefault("checkin_tasks", [])
     config.setdefault("scheduler_enabled", False)
     config.setdefault("web_users", [])
-    config.setdefault("llm_settings", {
-        "api_url": "",
-        "api_key": "",
-        "model_name": "",
-        "enabled": False
-    })
+    notification_settings = config.setdefault("notification_settings", {})
+    if not isinstance(notification_settings, dict):
+        notification_settings = {}
+        config["notification_settings"] = notification_settings
+    notification_settings.setdefault("enabled", False)
+    notification_settings.setdefault("bot_token", "")
+    notification_settings.setdefault("chat_id", "")
+    notification_settings.setdefault("api_base_url", "https://api.telegram.org")
+
+    llm_settings = config.setdefault("llm_settings", {})
+    if not isinstance(llm_settings, dict):
+        raise ValueError("配置项 llm_settings 必须是 JSON 对象。")
+    llm_settings.setdefault("api_type", LLM_API_COMPLETIONS)
+    llm_settings.setdefault("api_url", "")
+    llm_settings.setdefault("api_key", "")
+    llm_settings.setdefault("model_name", "")
 
     migrated_to_slots_this_run = False
 
@@ -107,17 +135,15 @@ def load_config():
              default_slot_id_for_tasks = first_slot_id
         
     for task in config.get("checkin_tasks", []):
+        task.setdefault("enabled", True)
         if "selected_time_slot_id" not in task or migrated_to_slots_this_run:
             task["selected_time_slot_id"] = default_slot_id_for_tasks
             
     return config
 
 def save_config(config_data):
-    from filelock import FileLock
-    lock_file = CONFIG_FILE + ".lock"
     os.makedirs(DATA_DIR, exist_ok=True)
-    lock = FileLock(lock_file, timeout=10)
-    with lock:
+    with get_config_lock(CONFIG_FILE):
         with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
             json.dump(config_data, f, indent=2, ensure_ascii=False)
 

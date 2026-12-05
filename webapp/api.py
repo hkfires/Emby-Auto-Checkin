@@ -1,12 +1,17 @@
-import logging, os, asyncio, httpx, base64, json, sqlite3, threading
+import logging, os, asyncio, httpx, json, sqlite3, threading
+from pathlib import Path
 from openai import AsyncOpenAI
 from flask import Blueprint, request, jsonify, current_app, flash
 from flask_login import current_user, login_required
-from utils.config import load_config, save_config
+import utils.config as config_storage
+from utils.config import LLM_API_COMPLETIONS, LLM_API_TYPES, load_config, save_config
+from utils.vision import VisionRecognitionError, recognize_image
 from utils.log import (
     STALE_TASK_STATE_SECONDS,
     beijing_today_str,
     claim_daily_task,
+    cancel_queued_task,
+    clear_task_planned_time,
     complete_daily_task,
     ensure_daily_task_rows,
     get_daily_task_counts,
@@ -20,6 +25,9 @@ from utils.log import (
 from utils.tgservice_api import execute_action, manage_session
 from utils.scheduler_api import notify_scheduler_to_reconcile
 from tgservice.checkin_strategies import STRATEGY_MAPPING, get_strategy_display_name
+from utils.notification import NotificationError, notify_checkin_failure, send_telegram_message
+from utils.log import record_notification_failure
+from utils.common import get_masked_token
 
 api = Blueprint('api', __name__)
 logger = logging.getLogger(__name__)
@@ -38,69 +46,42 @@ def require_api_authentication():
 async def test_llm_connection():
     base_api_url = request.form.get('api_url', '').strip().rstrip('/')
     api_key = request.form.get('api_key')
-    model_name = request.form.get('model_name')
+    model_name = request.form.get('model_name', '').strip()
+    api_type = request.form.get('api_type', LLM_API_COMPLETIONS)
     if not all([base_api_url, api_key, model_name]):
-        return jsonify({"success": False, "message": "API URL, API Key 和模型名称均不能为空。"}), 400
-
-    client = AsyncOpenAI(
-        base_url=f"{base_api_url}/v1",
-        api_key=api_key,
-    )
-
-    image_path = os.path.join(current_app.static_folder, 'test_image.png')
-    if not os.path.exists(image_path):
-        return jsonify({"success": False, "message": "测试失败：未找到测试图片 static/test_image.png。请先放置一张图片用于测试。"}), 400
-    
-    with open(image_path, "rb") as image_file:
-        test_image_base64 = base64.b64encode(image_file.read()).decode('utf-8')
-
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "这是一张图片问答截图。请仔细观察图片上半部分的主要物体，然后在下方的几个文字选项按钮中，选择一个最能准确描述该物体的词语。请直接返回你选择的那个词语，不要包含任何其他文字、解释或标点符号。如果你不支持读取图片并识别，则明确说明当前模型不支持图片识别。"},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{test_image_base64}"}}
-            ]
-        }
-    ]
+        return jsonify({"success": False, "message": "API URL、API Key 和模型名称均不能为空。"}), 400
+    if api_type not in LLM_API_TYPES:
+        return jsonify({"success": False, "message": "不支持的 LLM API 类型。"}), 400
 
     try:
-        full_content = ""
-        stream = await client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            stream=True,
-            timeout=60
+        image_bytes = (Path(current_app.static_folder) / 'test_image.png').read_bytes()
+    except FileNotFoundError:
+        return jsonify({"success": False, "message": "测试失败：未找到测试图片 static/test_image.png。"}), 400
+
+    try:
+        answer = await recognize_image(
+            base_api_url, api_key, model_name, api_type,
+            image_bytes, 'image/png', ('车', '社交平台', '路由器', '口罩'),
         )
-        async for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                full_content += chunk.choices[0].delta.content
+        if not answer:
+            return jsonify({"success": False, "message": "连接成功，但模型未返回有效答案。"})
+        if answer != '路由器':
+            if '不支持图片识别' in answer:
+                return jsonify({"success": False, "message": f"测试失败。模型不支持图片识别，返回结果：{answer}"})
+            return jsonify({"success": False, "message": f"测试失败。模型返回了非预期的结果：{answer}"})
 
-        if full_content:
-            if full_content.strip() == "路由器":
-                config = load_config()
-                llm_settings = config.get('llm_settings', {})
-                llm_settings['api_url'] = base_api_url
-                llm_settings['api_key'] = api_key
-                llm_settings['model_name'] = model_name
-                config['llm_settings'] = llm_settings
-                save_config(config)
-                
-                message = f"测试成功。模型正确识别出了图片内容为：{full_content}"
-                return jsonify({"success": True, "message": message})
-            elif "不支持图片识别" in full_content:
-                message = f"测试失败。模型不支持图片识别，返回结果：{full_content}"
-                return jsonify({"success": False, "message": message})
-            else:
-                message = f"测试失败。模型返回了非预期的结果：{full_content}"
-                return jsonify({"success": False, "message": message})
-        else:
-            message = "连接成功，但未能从API响应中解析出任何有效内容。"
-            return jsonify({"success": False, "message": message})
-
+        with config_storage.get_config_lock(config_storage.CONFIG_FILE):
+            config = load_config()
+            config.setdefault('llm_settings', {}).update(
+                api_url=base_api_url, api_key=api_key, model_name=model_name, api_type=api_type,
+            )
+            save_config(config)
+        return jsonify({"success": True, "message": f"测试成功。模型正确识别出了图片内容为：{answer}"})
+    except VisionRecognitionError as e:
+        return jsonify({"success": False, "message": f"测试失败：{e}"})
     except Exception as e:
-        logger.error(f"测试LLM API连接时发生未知错误: {e}")
-        return jsonify({"success": False, "message": f"发生未知错误: {e}"}), 500
+        logger.error(f"测试 LLM API 失败: {e}")
+        return jsonify({"success": False, "message": f"测试 LLM API 失败: {e}"}), 500
 
 @api.route('/llm/models', methods=['POST'])
 @login_required
@@ -517,6 +498,53 @@ def delete_tasks_batch():
     else:
         return jsonify({"success": False, "message": "未找到要删除的任务。"}), 404
 
+@api.route('/tasks/set_enabled', methods=['POST'])
+@login_required
+def set_tasks_enabled():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get('enabled')) is not bool:
+        return jsonify({"success": False, "message": "enabled 必须为布尔值。"}), 400
+    requested_tasks = data.get('tasks')
+    if not isinstance(requested_tasks, list) or not requested_tasks:
+        return jsonify({"success": False, "message": "未选择任务。"}), 400
+
+    identities = set()
+    for task in requested_tasks:
+        if not isinstance(task, dict):
+            return jsonify({"success": False, "message": "无效的任务参数。"}), 400
+        identity = task_identity(
+            task.get('user_telegram_id'), task.get('target_type'), task.get('identifier')
+        )
+        if not identity:
+            return jsonify({"success": False, "message": "无效的任务标识。"}), 400
+        identities.add(identity)
+
+    with config_storage.get_config_lock(config_storage.CONFIG_FILE):
+        config = load_config()
+        matched_tasks = [
+            task for task in config.get('checkin_tasks', [])
+            if task_identity_from_config(task) in identities
+        ]
+        if not matched_tasks:
+            return jsonify({"success": False, "message": "未找到指定的任务。"}), 404
+
+        enabled = data['enabled']
+        for task in matched_tasks:
+            task['enabled'] = enabled
+        save_config(config)
+        if not enabled:
+            for task in matched_tasks:
+                identity = task_identity_from_config(task)
+                cancel_queued_task(identity)
+                clear_task_planned_time(identity)
+    notify_scheduler_to_reconcile()
+    action = "启用" if enabled else "禁用"
+    return jsonify({
+        "success": True, "updated_count": len(matched_tasks),
+        "message": f"已{action} {len(matched_tasks)} 个任务。",
+    })
+
+
 @api.route('/tasks/update_slot', methods=['POST'])
 @login_required
 def update_task_slot():
@@ -635,12 +663,13 @@ def delete_task():
 @api.route('/scheduler/reconcile', methods=['POST'])
 @login_required
 def reconcile_scheduler_tasks():
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
         return jsonify({"success": False, "message": "无效的请求：缺少JSON body。"}), 400
 
     task_ids = data.get('task_ids')
-    if not task_ids or not isinstance(task_ids, list):
+    if (not isinstance(task_ids, list) or not task_ids
+            or any(not isinstance(task_id, str) or not task_id.strip() for task_id in task_ids)):
         return jsonify({"success": False, "message": "缺少或无效的 'task_ids' 参数。"}), 400
 
     SCHEDULER_HOST = os.environ.get("SCHEDULER_HOST", "localhost")
@@ -748,21 +777,25 @@ async def manual_action():
 
     identity = task_identity(user_telegram_id, target_type, identifier)
     state_date = beijing_today_str()
-    configured_task = next(
-        (
-            task
-            for task in config.get("checkin_tasks", [])
-            if task_identity_from_config(task) == identity
-        ),
-        None,
-    )
-    claim = {"claimed": False, "token": None, "reason": "not_configured"}
-    if configured_task is not None:
-        claim = claim_daily_task(identity, "manual", allow_retry=True, state_date=state_date)
-        if not claim["claimed"]:
-            if claim["reason"] == "in_progress":
-                return jsonify({"success": False, "message": "该任务正在排队或执行中，请稍后再试。"}), 409
-            return jsonify({"success": False, "message": "该任务今日状态暂时无法更新。"}), 503
+    with config_storage.get_config_lock(config_storage.CONFIG_FILE):
+        fresh_config = load_config()
+        configured_task = next(
+            (
+                task
+                for task in fresh_config.get("checkin_tasks", [])
+                if task_identity_from_config(task) == identity
+            ),
+            None,
+        )
+        claim = {"claimed": False, "token": None, "reason": "not_configured"}
+        if configured_task is not None:
+            if not configured_task.get("enabled", True):
+                return jsonify({"success": False, "message": "该任务已禁用，请先启用。"}), 409
+            claim = claim_daily_task(identity, "manual", allow_retry=True, state_date=state_date)
+            if not claim["claimed"]:
+                if claim["reason"] == "in_progress":
+                    return jsonify({"success": False, "message": "该任务正在排队或执行中，请稍后再试。"}), 409
+                return jsonify({"success": False, "message": "该任务今日状态暂时无法更新。"}), 503
 
     try:
         result = await execute_action(
@@ -789,12 +822,33 @@ async def manual_action():
     save_daily_checkin_log(log_entry)
     if claim["claimed"]:
         complete_daily_task(
-            identity,
-            claim["token"],
-            result.get("success"),
-            result.get("message"),
-            state_date=state_date,
+            identity, claim["token"], result.get("success"),
+            result.get("message"), state_date=state_date,
         )
+        result["today_status_display"] = (
+            "已执行（成功）" if result.get("success") else "已执行（失败）"
+        )
+        result["today_status_class"] = "success" if result.get("success") else "danger"
+        try:
+            result["today_task_summary"] = get_daily_task_counts(fresh_config, state_date)
+        except Exception as summary_exc:
+            logger.warning(f"获取今日任务统计失败: {summary_exc}")
+    if not result.get("success"):
+        try:
+            await notify_checkin_failure(
+                user_nickname=user_nickname,
+                user_telegram_id=user_telegram_id,
+                target_name=log_target_display_name,
+                target_type=target_type,
+                strategy_display=strategy_display,
+                message=result.get("message", "未知错误"),
+                execution_source="manual",
+                config=config,
+            )
+        except NotificationError as exc:
+            # Delivery failure is recorded independently of the completed task.
+            record_notification_failure(identity, "manual", exc.code)
+            result["notification_error"] = exc.code
 
     return jsonify(result)
 
@@ -870,17 +924,31 @@ async def execute_all_tasks_internal(
         if not identity:
             continue
 
-        if batch_id:
-            refresh_queued_batch(batch_id, state_date)
-            start_result = start_queued_task(identity, batch_id, state_date)
-            if not start_result["started"]:
+        # Re-read and claim under the same lock used by disabling and queue submission.
+        with config_storage.get_config_lock(config_storage.CONFIG_FILE):
+            fresh_config = load_config()
+            fresh_task = next(
+                (task for task in fresh_config.get("checkin_tasks", [])
+                 if task_identity_from_config(task) == identity),
+                None,
+            )
+            if fresh_task is None or not fresh_task.get("enabled", True):
+                if batch_id:
+                    cancel_queued_task(identity, batch_id, state_date)
                 continue
-            run_token = start_result["token"]
-        else:
-            claim = claim_daily_task(identity, "quick", allow_retry=False, state_date=state_date)
-            if not claim["claimed"]:
-                continue
-            run_token = claim["token"]
+            task_config_entry = fresh_task
+
+            if batch_id:
+                refresh_queued_batch(batch_id, state_date)
+                start_result = start_queued_task(identity, batch_id, state_date)
+                if not start_result["started"]:
+                    continue
+                run_token = start_result["token"]
+            else:
+                claim = claim_daily_task(identity, "quick", allow_retry=False, state_date=state_date)
+                if not claim["claimed"]:
+                    continue
+                run_token = claim["token"]
 
         user_telegram_id, target_type, target_identifier = identity
         user_config = user_map_by_id.get(user_telegram_id)
@@ -968,45 +1036,59 @@ async def execute_all_tasks_internal(
         }
         save_daily_checkin_log(log_entry)
         complete_daily_task(
-            identity,
-            run_token,
-            current_task_result.get("success"),
-            current_task_result.get("message"),
-            state_date=state_date,
+            identity, run_token, current_task_result.get("success"),
+            current_task_result.get("message"), state_date=state_date,
         )
+        if not current_task_result.get("success"):
+            try:
+                await notify_checkin_failure(
+                    user_nickname=user_nickname,
+                    user_telegram_id=user_telegram_id,
+                    target_name=log_target_name,
+                    target_type=target_type,
+                    strategy_display=strategy_display,
+                    message=current_task_result.get("message", "未知错误"),
+                    execution_source="quick",
+                    config=config,
+                )
+            except NotificationError as exc:
+                # Continue the batch only after durably recording delivery failure.
+                record_notification_failure(identity, "quick", exc.code)
+                current_task_result["notification_error"] = exc.code
 
     return {"all_tasks_results": results_list, "message": "所有任务执行完毕。"}
 
 
 @api.route('/tasks/execute_all', methods=['POST'])
 def execute_all_tasks_http():
-    config = load_config()
-    if not config.get("api_id") or not config.get("api_hash"):
-        return jsonify({"success": False, "message": "请先设置API ID和API Hash。"}), 400
+    with config_storage.get_config_lock(config_storage.CONFIG_FILE):
+        config = load_config()
+        if not config.get("api_id") or not config.get("api_hash"):
+            return jsonify({"success": False, "message": "请先设置API ID和API Hash。"}), 400
 
-    tasks_to_queue = list(config.get("checkin_tasks", []))
-    if not tasks_to_queue:
-        return jsonify({
-            "success": True,
-            "queued_count": 0,
-            "skipped_count": 0,
-            "message": "没有配置任务。",
-        })
+        tasks_to_queue = list(config.get("checkin_tasks", []))
+        if not tasks_to_queue:
+            return jsonify({
+                "success": True,
+                "queued_count": 0,
+                "skipped_count": 0,
+                "message": "没有配置任务。",
+            })
 
-    state_date = beijing_today_str()
-    ensure_daily_task_rows(config, state_date)
-    try:
-        batch_id, queued_count, skipped_count = queue_daily_tasks(
-            tasks_to_queue, state_date=state_date
-        )
-    except sqlite3.Error as exc:
-        logger.error(f"今日任务排队失败: {exc}")
-        return jsonify({
-            "success": False,
-            "queued_count": 0,
-            "skipped_count": 0,
-            "message": "任务状态数据库暂时不可用，请稍后重试。",
-        }), 503
+        state_date = beijing_today_str()
+        ensure_daily_task_rows(config, state_date)
+        try:
+            batch_id, queued_count, skipped_count = queue_daily_tasks(
+                tasks_to_queue, state_date=state_date
+            )
+        except sqlite3.Error as exc:
+            logger.error(f"今日任务排队失败: {exc}")
+            return jsonify({
+                "success": False,
+                "queued_count": 0,
+                "skipped_count": 0,
+                "message": "任务状态数据库暂时不可用，请稍后重试。",
+            }), 503
 
     if queued_count > 0:
         thread = threading.Thread(
@@ -1034,3 +1116,47 @@ def execute_all_tasks_http():
         "skipped_count": skipped_count,
         "message": message,
     })
+
+
+@api.route('/notification/test', methods=['POST'])
+@login_required
+async def test_notification():
+    config = load_config()
+    saved_settings = config.get('notification_settings', {})
+
+    submitted_token = request.form.get('bot_token', '').strip()
+    submitted_chat_id = request.form.get('chat_id', '').strip()
+    submitted_api_base_url = request.form.get('api_base_url', '').strip()
+
+    original_token = saved_settings.get('bot_token', '')
+    masked_token = get_masked_token(original_token)
+
+    if submitted_token and submitted_token != masked_token:
+        bot_token = submitted_token
+    else:
+        bot_token = original_token
+
+    chat_id = submitted_chat_id or saved_settings.get('chat_id', '')
+    api_base_url = submitted_api_base_url or saved_settings.get('api_base_url', '') or 'https://api.telegram.org'
+
+    if not bot_token:
+        return jsonify({"success": False, "message": "Bot Token 不能为空。"}), 400
+    if not chat_id:
+        return jsonify({"success": False, "message": "Chat ID 不能为空。"}), 400
+
+    test_text = (
+        "🔔 <b>Emby 签到助手 - 测试通知</b>\n\n"
+        "恭喜！当您看到这条消息时，说明 Telegram Bot 通知已经配置成功。\n"
+        "当签到任务失败时，系统将通过此机器人向您发送通知。"
+    )
+
+    try:
+        await send_telegram_message(
+            bot_token=bot_token, chat_id=chat_id, text=test_text,
+            api_base_url=api_base_url,
+        )
+    except NotificationError as exc:
+        # HTTP boundary returns only stable, credential-free error details.
+        status = 400 if exc.code in {"configuration_error", "destination_blocked"} else 502
+        return jsonify({"success": False, "error_code": exc.code, "message": str(exc)}), status
+    return jsonify({"success": True, "message": "测试通知发送成功！请在 Telegram 中查收。"})

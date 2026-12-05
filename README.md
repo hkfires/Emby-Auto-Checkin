@@ -19,8 +19,10 @@
 | **发送签到指令** | 最简单的策略，直接向机器人发送指定的命令`/checkin`。 |
 | **点击签到按钮** | 发送 `/start` 后，点击响应消息中的“签到”按钮，适用于大部分简单签到机器人。 |
 | **签到按钮+验证** | 点击签到按钮后，需要完成数学计算题验证。 |
-| **checkin+图片识别** | 发送 `/checkin` 后，需要识别图片验证码并点击对应选项。**需要配置OpenAI兼容格式的API**。 |
+| **checkin+图片识别** | 发送 `/checkin` 后，识别图片验证码并点击对应选项。需要先完成 LLM API 设置。 |
 | **发送自定义消息** | 向指定的群组或频道发送自定义内容，通常用于“冒泡”或发言任务。 |
+
+在 Web「LLM API 设置」中选择 **Chat Completions** 或 **Decisions**，选择支持该接口图片输入的模型，再点击「测试模型并保存」。旧配置默认使用 Chat Completions。
 
 ## 已适配的 Emby 社群
 
@@ -75,6 +77,21 @@ bash <(curl -fsSL https://get.docker.com)
 ### 数据持久化
 
 应用程序的所有持久化数据（包括主配置文件 `config_data.json`、日志数据库以及所有用户的 Telegram 会话文件 `.session`）都存储在项目根目录的 `data/` 文件夹中。
+
+## 签到失败通知
+
+在 Web「通知设置」中填写 Bot Token 和 Chat ID，启用并发送测试通知。私聊接收者需先向机器人发送 `/start`。
+
+默认仅允许 `https://api.telegram.org`。自定义反代必须由服务器管理员在 **webapp 和 scheduler 两个服务**的环境变量中加入白名单，例如：
+
+```yaml
+environment:
+  - NOTIFICATION_TRUSTED_ORIGINS=https://tg-proxy.example.com
+```
+
+多个基础地址用逗号分隔，仅支持 HTTPS origin（可含端口，不含路径、查询参数或凭据）。即使在白名单内，也禁止连接私网、回环、链路本地等非公网地址。请求使用经过检查的固定 IP，保留原域名进行 TLS 验证，不跟随重定向、不使用 HTTP(S)_PROXY 环境变量。请只信任能够接收 Bot Token 的反代。
+
+通知失败不修改已完成的签到结果；任务返回独立的 `notification_error` 错误码，并在 `data/checkin_log.db` 的 `notification_failures` 表和 ERROR 日志中记录任务标识、来源及错误码。测试通知 API 以 HTTP 400（配置/目标被禁止）或 502（网络、协议或 API 拒绝）明确报告失败。无效 JSON 属于 `protocol_error`，不会当作普通 API 拒绝处理。
 
 ## 日常维护
 

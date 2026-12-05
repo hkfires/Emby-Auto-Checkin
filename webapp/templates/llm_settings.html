@@ -11,12 +11,18 @@
         <h4 class="alert-heading">配置提示</h4>
         <ul>
             <li>API URL 请填写基础地址 (Base URL)，例如 <code>https://api.example.com</code>。程序会自动在末尾拼接 <code>/v1</code>，请勿重复添加。</li>
-            <li>推荐使用 <code>gemini-2.5-flash-lite</code> 模型，它在速度和识别准确率上表现优异且成本较低。</li>
-            <li>请确保填写的 API Key 拥有调用所选模型的权限。</li>
+            <li>所选模型和 API Key 必须支持对应接口的图片输入。</li>
         </ul>
     </div>
 
     <form method="POST" action="{{ url_for('views.llm_settings_page') }}">
+        <div class="mb-3">
+            <label for="api_type" class="form-label">API 类型</label>
+            <select class="form-control" id="api_type" name="api_type">
+                <option value="completions"{% if llm_settings.api_type != 'decisions' %} selected{% endif %}>Chat Completions</option>
+                <option value="decisions"{% if llm_settings.api_type == 'decisions' %} selected{% endif %}>Decisions</option>
+            </select>
+        </div>
         <div class="mb-3">
             <label for="api_url" class="form-label">API URL</label>
             <input type="url" class="form-control" id="api_url" name="api_url" value="{{ llm_settings.api_url or '' }}" placeholder="只支持OpenAI兼容模式API" required>
@@ -34,8 +40,14 @@
                     {% else %}
                         <option value="" disabled selected>请先获取模型列表</option>
                     {% endif %}
+                    <option value="__manual__">手动输入模型名称…</option>
                 </select>
                 <button class="btn btn-outline-secondary" type="button" id="fetch-models-btn">获取模型列表</button>
+            </div>
+            <small class="form-text text-muted">模型列表中没有所需模型时，可选择“手动输入模型名称…”。</small>
+            <div id="manual-model-entry" class="mt-2" style="display: none;">
+                <label for="manual_model_name" class="form-label">自定义模型名称</label>
+                <input type="text" class="form-control" id="manual_model_name" placeholder="请输入模型名称" disabled>
             </div>
         </div>
         <button type="button" class="btn btn-primary" id="test-and-save-llm-settings">测试模型并保存</button>
@@ -43,7 +55,7 @@
     <div class="row mt-4">
         <div class="col-md-5">
             <h5>测试图片预览</h5>
-            <p>点击“测试模型”按钮时，将使用以下图片进行识别。</p>
+            <p>测试会使用所选 API 发送下方照片和预设选项，模拟真实签到的识别环节。</p>
             <img src="{{ url_for('static', filename='test_image.png') }}" class="img-fluid rounded border" style="max-width: 100%;" alt="测试图片">
         </div>
         <div class="col-md-7">
@@ -57,9 +69,31 @@
 {% block scripts %}
 <script>
 $(document).ready(function() {
+    const manualModelValue = '__manual__';
+    const modelSelect = $('#model_name');
+    const manualModelEntry = $('#manual-model-entry');
+    const manualModelInput = $('#manual_model_name');
+
+    function updateModelInputMode() {
+        const useManualModel = modelSelect.val() === manualModelValue;
+        manualModelEntry.toggle(useManualModel);
+        if (useManualModel) {
+            modelSelect.removeAttr('name');
+            manualModelInput.attr('name', 'model_name').prop('disabled', false).prop('required', true);
+        } else {
+            modelSelect.attr('name', 'model_name');
+            manualModelInput.removeAttr('name').prop('disabled', true).prop('required', false);
+        }
+    }
+
+    modelSelect.on('change', function() {
+        updateModelInputMode();
+        if (modelSelect.val() === manualModelValue) manualModelInput.trigger('focus');
+    });
+    updateModelInputMode();
+
     $('#fetch-models-btn').on('click', function() {
         const btn = $(this);
-        const modelSelect = $('#model_name');
         const apiUrl = $('#api_url').val();
         const apiKey = $('#api_key').val();
 
@@ -79,13 +113,27 @@ $(document).ready(function() {
             dataType: 'json',
             success: function(response) {
                 if (response.success) {
-                    modelSelect.empty();
+                    const selectedModel = modelSelect.val();
+                    modelSelect.empty().append($('<option>', {
+                        value: '',
+                        text: '请选择模型',
+                        disabled: true
+                    }));
                     $.each(response.models, function(i, model) {
                         modelSelect.append($('<option>', {
                             value: model.id,
                             text: model.id
                         }));
                     });
+                    if (selectedModel && selectedModel !== manualModelValue &&
+                        modelSelect.find('option').filter(function() { return this.value === selectedModel; }).length === 0) {
+                        modelSelect.append($('<option>', { value: selectedModel, text: selectedModel }));
+                    }
+                    modelSelect.append($('<option>', { value: manualModelValue, text: '手动输入模型名称…' }));
+                    if (selectedModel) {
+                        modelSelect.val(selectedModel);
+                    }
+                    updateModelInputMode();
                     showAlert('模型列表获取成功！', 'success');
                 } else {
                     showAlert(`获取模型列表失败: ${response.message}`, 'danger');
@@ -108,6 +156,9 @@ $(document).ready(function() {
         const btn = $(this);
         const resultArea = $('#test-result-area');
         const form = btn.closest('form');
+        if (!form[0].reportValidity()) {
+            return;
+        }
 
         resultArea.empty().append(
             $('<p>', { class: 'text-info' }).text('正在测试模型，请稍候...')
@@ -117,11 +168,7 @@ $(document).ready(function() {
         $.ajax({
             url: "{{ url_for('api.test_llm_connection') }}",
             type: 'POST',
-            data: {
-                api_url: $('#api_url').val(),
-                api_key: $('#api_key').val(),
-                model_name: $('#model_name').val()
-            },
+            data: form.serialize(),
             dataType: 'json',
             success: function(response) {
                 const resultType = response.success ? 'success' : 'danger';
