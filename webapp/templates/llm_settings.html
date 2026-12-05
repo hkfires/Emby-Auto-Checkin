@@ -11,14 +11,14 @@
         <h4 class="alert-heading">配置提示</h4>
         <ul>
             <li>API URL 请填写基础地址 (Base URL)，例如 <code>https://api.example.com</code>。程序会自动在末尾拼接 <code>/v1</code>，请勿重复添加。</li>
-            <li>所选模型和 API Key 必须支持对应接口的图片输入。若模型列表中没有所需模型，可以手动填写模型名称。</li>
+            <li>所选模型和 API Key 必须支持对应接口的图片输入。</li>
         </ul>
     </div>
 
     <form method="POST" action="{{ url_for('views.llm_settings_page') }}">
         <div class="mb-3">
             <label for="api_type" class="form-label">API 类型</label>
-            <select class="form-select" id="api_type" name="api_type">
+            <select class="form-control" id="api_type" name="api_type">
                 <option value="completions"{% if llm_settings.api_type != 'decisions' %} selected{% endif %}>Chat Completions</option>
                 <option value="decisions"{% if llm_settings.api_type == 'decisions' %} selected{% endif %}>Decisions</option>
             </select>
@@ -34,10 +34,21 @@
         <div class="mb-3">
             <label for="model_name" class="form-label">模型名称</label>
             <div class="input-group">
-                <input type="text" class="form-control" id="model_name" name="model_name" list="llm-models" value="{{ llm_settings.model_name or '' }}" placeholder="填写模型名称，或获取模型列表" required>
+                <select class="form-control" id="model_name" name="model_name" required>
+                    {% if llm_settings.model_name %}
+                        <option value="{{ llm_settings.model_name }}" selected>{{ llm_settings.model_name }}</option>
+                    {% else %}
+                        <option value="" disabled selected>请先获取模型列表</option>
+                    {% endif %}
+                    <option value="__manual__">手动输入模型名称…</option>
+                </select>
                 <button class="btn btn-outline-secondary" type="button" id="fetch-models-btn">获取模型列表</button>
             </div>
-            <datalist id="llm-models"></datalist>
+            <small class="form-text text-muted">模型列表中没有所需模型时，可选择“手动输入模型名称…”。</small>
+            <div id="manual-model-entry" class="mt-2" style="display: none;">
+                <label for="manual_model_name" class="form-label">自定义模型名称</label>
+                <input type="text" class="form-control" id="manual_model_name" placeholder="请输入模型名称" disabled>
+            </div>
         </div>
         <button type="button" class="btn btn-primary" id="test-and-save-llm-settings">测试模型并保存</button>
     </form>
@@ -58,9 +69,30 @@
 {% block scripts %}
 <script>
 $(document).ready(function() {
+    const manualModelValue = '__manual__';
+    const modelSelect = $('#model_name');
+    const manualModelEntry = $('#manual-model-entry');
+    const manualModelInput = $('#manual_model_name');
+
+    function updateModelInputMode() {
+        const useManualModel = modelSelect.val() === manualModelValue;
+        manualModelEntry.toggle(useManualModel);
+        modelSelect.prop('disabled', useManualModel);
+        if (useManualModel) {
+            modelSelect.removeAttr('name');
+            manualModelInput.attr('name', 'model_name').prop('disabled', false).prop('required', true).trigger('focus');
+        } else {
+            modelSelect.attr('name', 'model_name');
+            manualModelInput.removeAttr('name').prop('disabled', true).prop('required', false);
+        }
+    }
+
+    modelSelect.on('change', updateModelInputMode);
+    updateModelInputMode();
+
     $('#fetch-models-btn').on('click', function() {
         const btn = $(this);
-        const modelList = $('#llm-models');
+        const selectedModel = modelSelect.val();
         const apiUrl = $('#api_url').val();
         const apiKey = $('#api_key').val();
 
@@ -80,10 +112,30 @@ $(document).ready(function() {
             dataType: 'json',
             success: function(response) {
                 if (response.success) {
-                    modelList.empty();
+                    modelSelect.empty().append($('<option>', {
+                        value: '',
+                        text: '请选择模型',
+                        disabled: true
+                    }));
                     $.each(response.models, function(i, model) {
-                        modelList.append($('<option>', { value: model.id }));
+                        modelSelect.append($('<option>', {
+                            value: model.id,
+                            text: model.id
+                        }));
                     });
+                    if (selectedModel && selectedModel !== manualModelValue &&
+                        modelSelect.find('option').filter(function() { return this.value === selectedModel; }).length === 0) {
+                        modelSelect.append($('<option>', { value: selectedModel, text: selectedModel }));
+                    }
+                    modelSelect.append($('<option>', { value: manualModelValue, text: '手动输入模型名称…' }));
+                    if (selectedModel === manualModelValue) {
+                        modelSelect.val(manualModelValue);
+                    } else if (selectedModel && modelSelect.find('option').filter(function() {
+                        return this.value === selectedModel;
+                    }).length) {
+                        modelSelect.val(selectedModel);
+                    }
+                    updateModelInputMode();
                     showAlert('模型列表获取成功！', 'success');
                 } else {
                     showAlert(`获取模型列表失败: ${response.message}`, 'danger');
