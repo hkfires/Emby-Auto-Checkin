@@ -60,11 +60,18 @@ async def test_llm_connection():
     with open(image_path, "rb") as image_file:
         test_image_base64 = base64.b64encode(image_file.read()).decode('utf-8')
 
+    options = ('车', '社交平台', '路由器', '口罩')
+    options_text = ', '.join(f"'{option}'" for option in options)
+    prompt_text = (
+        "请根据图片内容，从以下选项中选择最匹配的一个，并只返回该选项的文本，"
+        "严禁包含任何其他文字、标点、说明、置信度或格式标记。\n"
+        f"选项: {options_text}"
+    )
     messages = [
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": "这是一张图片问答截图。请仔细观察图片上半部分的主要物体，然后在下方的几个文字选项按钮中，选择一个最能准确描述该物体的词语。请直接返回你选择的那个词语，不要包含任何其他文字、解释或标点符号。如果你不支持读取图片并识别，则明确说明当前模型不支持图片识别。"},
+                {"type": "text", "text": prompt_text},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{test_image_base64}"}}
             ]
         }
